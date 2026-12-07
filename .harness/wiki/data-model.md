@@ -22,6 +22,8 @@ users ──→ tasting_records ──→ teas
 users ──→ garden_plants
 ```
 
+> AI / 遥测 / 实验 / 记忆层的 13 张增量表（V3–V12）见 §7，本图只画文化与核心业务表。
+
 ## 2. 表结构
 
 ### teas（茶叶主表）
@@ -102,3 +104,40 @@ teas 200 / tea_regions 50 / tea_processes 6 / tea_people 100 / tea_poems 500 / t
 
 - 🟢 茶叶分类按六大茶类，冲泡参数符合茶类常识（`tea-tasting` 基准表）。
 - 🔴 不编造茶名 / 茶器 / 历史人物；不确定标 "待核实"；优先用 `src/data/` 已有数据。
+
+## 7. AI / 遥测 / 实验 / 记忆层表（V1 + V3–V12 增量）
+
+> 全库 24 张表：§2 覆盖文化/核心 11 张，本节覆盖其余 13 张。字段以 `backend/src/main/resources/db/migration/` 脚本为准，本节只列写代码前必知的关键字段与约束。
+
+### 7.1 AI 会话与知识检索（V3）
+
+- `culture_chunks` — 文化知识分块 + 向量：`source_type`/`source_id` 指向源表，`chunk_text`、`metadata JSONB`、`embedding vector(1024)`（pgvector）、`status`（默认 `pending`，embedding 就绪后 `ready`）。检索侧只取 `status='ready'`。
+- `ai_chat_sessions` — 一次对话一行：`user_id`、`topic`、`agent`。
+- `ai_messages` — 会话消息：`session_id` FK、`role`（user/assistant/tool）、`content`、`agent`、`tokens`（该条消耗）。
+
+### 7.2 AI 成本与提示词（V1）
+
+- `ai_usage_logs` — 逐次调用记账：`user_id`、`agent`、`model`、`tokens_in`/`tokens_out`、`latency`、`prompt_version`。**成本与延迟看本表**。
+- `agent_prompts` — 提示词版本库：`agent` + `version`、`content`、`status`（默认 `draft`）。运行时按 active 版本加载。
+
+### 7.3 评测与实验（V5 / V9 / V10）
+
+- `ai_eval_traces` — 四层归因 Trace（append-only）：`session_id`、`request_id UUID`、`agent_type`、`input_layer`（原问 + 意图）、`context_layer`（历史锚定 + 检索命中快照）、`plan_layer`（路由 + 复杂度）、`exec_layer`（工具调用 + 降级标记）、`output`、`tokens_in/out`、`latency_ms`、`error_code`。V10 增 `quality_layer JSONB`：离线评分 relevance/groundedness/actionability/tone（各 1–5）+ overall + judge_version；`NULL` = 未评分。索引 `idx_eval_traces_unjudged` 只扫「未评分且无错误」行。
+- `ab_experiments` — A/B 实验：`exp_key` 唯一（如 `ai.fallback.enabled`）且作分桶哈希前缀；`status` CHECK ∈ draft/running/paused/stopped；`traffic_percent` 0–100 CHECK；`variants`/`guardrail` JSONB；`stop_reason` 自动回滚写 `auto_rollback: <指标>`。**不落 assignment 表**——分桶无状态，按 client_id 哈希现算。
+
+### 7.4 遥测（V8）
+
+- `telemetry_events` — 遥测原始行：`client_event_id`/`client_id`/`session_id` UUID、`event_type`（error/metric）、`route`、错误定位（`fingerprint`/`message`/`stack`/`source_file`+`line_no`+`col_no`）、指标（`metric_name`/`metric_value`/`metric_rating`）、`occurred_at`（客户端时钟）/`received_at`（服务端时钟）。
+- `error_fingerprints` — 错误指纹聚合：`fingerprint` 唯一、`occurrences`/`affected_sessions` 计数、`review_status`（默认 `pending`）+ `reviewed_by`/`reviewed_at`/`review_note`。
+- `slo_snapshots` — SLO 快照：`window_start`/`window_end`、`metric`、`p75`、`sample_count`、`slo_target`、`slo_met`。
+
+### 7.5 运行时技能、画像与能量（V6 / V12 / V4）
+
+- `agent_skills` — 运行时领域技能段：`(agent, domain)` 唯一，`skill TEXT` 为注入上下文的子指令，`status` 默认 active。
+- `user_memory` — 跨会话画像：`(user_id, key)` 唯一，`key` CHECK ∈ preference/restriction/habit，`value` 是 ≤50 字摘要，同 key 合并写回不追加行；`source_session_id` 不建 FK（会话删后画像按隐私红线保留）；`user_id` FK → `users`。
+- `garden_energy_events` — 茶园能量流水：`user_id`、`client_id`、`amount`、`source`（S1 仅 `tasting`，brew/streak/quest 预留）、`collected_at`（NULL = 未收）。
+
+### 7.6 读法
+
+- 写 AI / 遥测 SQL 前读本节 + 对应迁移脚本；`ai_usage_logs`（成本）与 `ai_eval_traces`（归因）职责不同，别混用。
+- 新增 AI / 遥测表属 L3：同时更新本节与 `.harness/changes/` 迁移对。
